@@ -14,7 +14,7 @@ def get_json(url: str) -> dict:
 
 
 #timestamp＊4を/api/clock-offset-samples に POST する。？？
-def post_json(url: str, payload: dict) -> dict:
+def post_json(url: str, payload: dict, *, timeout: float = 5) -> dict:
     body = json.dumps(payload).encode("utf-8")
     http_request = request.Request(
         url,
@@ -22,7 +22,7 @@ def post_json(url: str, payload: dict) -> dict:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with request.urlopen(http_request, timeout=5) as response:
+    with request.urlopen(http_request, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 

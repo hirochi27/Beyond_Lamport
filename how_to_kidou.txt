@@ -10,3 +10,27 @@ python app/experiment_runner.py --clients 5 --samples 100 --warmup 5 --interval 
   --client-id client-a \
   --title "timestamp check"
 
+
+Tree の HTTP 起動例（親1＋子2、WSL側で各行を別ターミナルから実行）
+lscpu -e=CPU,CORE,SOCKET
+taskset -c 0 ~/.venvs/beyond-lamport/bin/python -B -m app.parallel_sequencer.http_api parent --host 0.0.0.0 --port 8000 --child-ports 8001 8002
+taskset -c 2 ~/.venvs/beyond-lamport/bin/python -B -m app.parallel_sequencer.http_api child --host 0.0.0.0 --port 8001 --child-id child-1 --parent-port 8000
+taskset -c 4 ~/.venvs/beyond-lamport/bin/python -B -m app.parallel_sequencer.http_api child --host 0.0.0.0 --port 8002 --child-id child-2 --parent-port 8000
+
+CPU番号はWSLで異なる CORE に対応する番号を指定する。
+以下は負荷生成PCで実行する。192.168.1.20 は実際に到達できるデスクトップのLAN IPに置き換える。
+WSLのNATを使う場合は8000～8002をWindowsからWSLに転送する。
+
+HOST=192.168.1.20
+for port in 8001 8002; do
+  curl --fail-with-body -H 'Content-Type: application/json' -d '{}' "http://$HOST:$port/api/parent-clock/calibrate"
+  python -B -m app.probe_client --sequencer "http://$HOST:$port" --client-id "user-$port" --samples 20 --warmup 2 --interval 0.01
+  python -B -m app.ticket_client --sequencer "http://$HOST:$port" --client-id "user-$port" --title "LAN test"
+done
+
+全送信の応答を受け取ってから、親に最終順序を要求する。
+expected_counts は --child-ports と同じ順序で各子の受信予定件数を指定する。
+curl --fail-with-body -H 'Content-Type: application/json' -d '{"expected_counts":[1,1]}' "http://$HOST:8000/api/request-messages/topological-order"
+
+子は確定後の追加送信を409で拒否し、同じ件数での確定リクエストには同じ順序を返す。
+次の試行を始める前に、全子の /api/experiment/reset へ POST してから再校正する。
