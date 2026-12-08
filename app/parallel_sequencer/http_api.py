@@ -11,7 +11,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, TypeAdapter
 
-from ..beyond_lamport import ClockOffsetEstimator
+from ..beyond_lamport import ClockOffsetEstimator, ClockProbeSample
 from ..main import (
     ClockProbeSampleRequest,
     RequestMessageRequest,
@@ -49,13 +49,16 @@ def add_common_routes(app: FastAPI) -> None:
     app.add_api_route("/api/clock-probe", clock_probe)
 
 
-def create_child_app(child_id: str, parent_port: int) -> FastAPI:
+def create_child_app(child_id: str, parent_port: int | None) -> FastAPI:
     app = FastAPI(title=f"Beyond Lamport Tree {child_id}")
     add_common_routes(app)
     lock = Lock()
     estimator = ClockOffsetEstimator()
     messages: list[dict] = []
-    parent_offset = None
+    identity_offset = None
+    if parent_port is None:
+        identity_offset = ClockOffsetEstimator().add_sample(ClockProbeSample(child_id, 0, 1, 1, 2))
+    parent_offset = identity_offset
     sealed_order = None
     generation = 0
 
@@ -65,7 +68,7 @@ def create_child_app(child_id: str, parent_port: int) -> FastAPI:
         with lock:
             estimator = ClockOffsetEstimator()
             messages.clear()
-            parent_offset = None
+            parent_offset = identity_offset
             sealed_order = None
             generation += 1
         return {"status": "ready"}
@@ -73,6 +76,8 @@ def create_child_app(child_id: str, parent_port: int) -> FastAPI:
     @app.post("/api/parent-clock/calibrate")
     def calibrate(request: CalibrationRequest):
         nonlocal parent_offset
+        if parent_port is None:
+            raise HTTPException(400, "Single has no parent clock to calibrate")
         with lock:
             if sealed_order is not None:
                 raise HTTPException(409, "This run is finalized; reset before recalibrating")
@@ -139,6 +144,15 @@ def create_child_app(child_id: str, parent_port: int) -> FastAPI:
                     raise HTTPException(409, str(exc)) from exc
             return {"child_id": child_id, "requests": [asdict(item) for item in sealed_order]}
 
+    if parent_port is None:
+        @app.post("/api/request-messages/topological-order")
+        def finalize_single(request: TreeOrderRequest):
+            if len(request.expected_counts) != 1:
+                raise HTTPException(422, "Supply one expected count for Single")
+            result = ordered_requests(ChildOrderRequest(expected_count=request.expected_counts[0]))
+            items = result["requests"]
+            return {"ordered_message_ids": [item["message_id"] for item in items], "ordered_requests": items}
+
     return app
 
 
@@ -191,19 +205,24 @@ def main():
     child = roles.add_parser("child")
     child.add_argument("--child-id", required=True)
     child.add_argument("--parent-port", type=int, required=True)
-    for role in (parent, child):
+    single = roles.add_parser("single")
+    for role in (parent, child, single):
         role.add_argument("--host", default="127.0.0.1")
         role.add_argument("--port", type=int, required=True)
     args = parser.parse_args()
-    linked_ports = args.child_ports if args.role == "parent" else [args.parent_port]
+    linked_ports = args.child_ports if args.role == "parent" else []
+    if args.role == "child":
+        linked_ports = [args.parent_port]
     if any(not 1 <= port <= 65535 for port in [args.port, *linked_ports]):
         parser.error("Ports must be between 1 and 65535")
     if args.port in linked_ports or len(set(linked_ports)) != len(linked_ports):
         parser.error("Use different ports for the parent and each child")
-    app = (
-        create_parent_app(args.child_ports) if args.role == "parent"
-        else create_child_app(args.child_id, args.parent_port)
-    )
+    if args.role == "parent":
+        app = create_parent_app(args.child_ports)
+    elif args.role == "child":
+        app = create_child_app(args.child_id, args.parent_port)
+    else:
+        app = create_child_app("single", None)
     uvicorn.run(app, host=args.host, port=args.port, workers=1)
 
 

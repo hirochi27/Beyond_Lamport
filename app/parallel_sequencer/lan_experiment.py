@@ -1,0 +1,202 @@
+"""Send repeatable Single or Tree experiment workloads from a separate PC."""
+
+import argparse
+import json
+import math
+import platform
+import sys
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from itertools import combinations
+from pathlib import Path
+from random import Random
+
+from ..probe_client import get_json, post_json
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+
+
+def workload(count, samples, seed):
+    rng = Random(seed)
+    users = []
+    for index in range(count):
+        mean = rng.randint(-150, 150) * 1_000_000
+        users.append({
+            "client_id": f"user-{index + 1}",
+            "mean_offset_ns": mean,
+            "stddev_offset_ns": 20_000_000,
+            "message_offset_ns": round(rng.gauss(mean, 20_000_000)),
+            "probe_offsets_ns": [round(rng.gauss(mean, 20_000_000)) for _ in range(samples)],
+        })
+    return users
+
+
+def collect_user_probes(receiver, user):
+    records = []
+    for offset in user["probe_offsets_ns"]:
+        start = time.monotonic_ns()
+        t1 = time.time_ns()
+        probe = get_json(f"{receiver}/api/clock-probe")
+        t4 = time.time_ns()
+        rtt_ns = time.monotonic_ns() - start
+        response = post_json(f"{receiver}/api/clock-offset-samples", {
+            "client_id": user["client_id"],
+            "client_send_time_ns": t1 + offset,
+            "client_receive_time_ns": t4 + offset,
+            **probe,
+        })
+        records.append({"observed_rtt_ns": rtt_ns, "applied_offset_ns": offset, **response})
+    return records
+
+
+def send_message(receiver, user, row):
+    sent = time.monotonic_ns()
+    response = post_json(f"{receiver}/api/request-messages", {
+        "client_id": user["client_id"],
+        "client_timestamp_ns": row["client_timestamp_ns"],
+        "payload": {"request_id": user["client_id"]},
+    })
+    return {**row, "send_started_monotonic_ns": sent,
+            "acknowledged_monotonic_ns": time.monotonic_ns(), **response}
+
+
+def run(args, output, users):
+    receivers = [url.rstrip("/") for url in args.receivers]
+    parent = args.parent.rstrip("/") if args.parent else None
+    assignments = [receivers[index % len(receivers)] for index in range(len(users))]
+    counts = [assignments.count(receiver) for receiver in receivers]
+    for receiver in receivers:
+        post_json(f"{receiver}/api/experiment/reset", {})
+
+    with ThreadPoolExecutor(max_workers=args.concurrency) as executor:
+        probe_start = time.monotonic_ns()
+        calibrations = []
+        if parent:
+            calibrations = list(executor.map(
+                lambda url: post_json(f"{url}/api/parent-clock/calibrate", {"samples": args.samples}),
+                receivers,
+            ))
+        probes = list(executor.map(collect_user_probes, assignments, users))
+        probe_end = time.monotonic_ns()
+
+        send_start = time.monotonic_ns()
+        pending = []
+        for index, (receiver, user) in enumerate(zip(assignments, users, strict=True)):
+            target_ns = send_start + round(index * args.interval_ms * 1_000_000)
+            remaining = target_ns - time.monotonic_ns()
+            if remaining > 0:
+                time.sleep(remaining / 1_000_000_000)
+            generated = time.monotonic_ns()
+            wall_time = time.time_ns()
+            row = {
+                "generation_rank": index,
+                "generation_monotonic_ns": generated,
+                "generation_wall_ns": wall_time,
+                "client_timestamp_ns": wall_time + user["message_offset_ns"],
+                "receiver": receiver,
+            }
+            pending.append(executor.submit(send_message, receiver, user, row))
+        submitted = [future.result() for future in pending]
+        result = post_json(
+            f"{parent or receivers[0]}/api/request-messages/topological-order",
+            {"expected_counts": counts},
+            timeout=120,
+        )
+        finish = time.monotonic_ns()
+
+    ordered_ids = result["ordered_message_ids"]
+    write_json(output / "probes.json", {"calibrations": calibrations, "user_probes": probes})
+    write_json(output / "requests.json", submitted)
+    write_json(output / "final_order.json", result)
+
+    ranks = {row["request_message"]["message_id"]: row["generation_rank"] for row in submitted}
+    if len(ranks) != len(users) or len(ordered_ids) != len(users) or set(ordered_ids) != ranks.keys():
+        raise ValueError("Final order does not contain exactly the submitted requests")
+    order = [ranks[message_id] for message_id in ordered_ids]
+    inversions = sum(first > second for first, second in combinations(order, 2))
+    pairs = len(users) * (len(users) - 1) // 2
+    without_rtt = (finish - send_start) / 1_000_000_000
+    with_rtt = (finish - probe_start) / 1_000_000_000
+    return {
+        "requests": len(users),
+        "children": len(receivers) if parent else 0,
+        "probe_phase_s": (probe_end - probe_start) / 1_000_000_000,
+        "total_without_rtt_s": without_rtt,
+        "total_with_rtt_s": with_rtt,
+        "throughput_without_rtt": len(users) / without_rtt,
+        "throughput_with_rtt": len(users) / with_rtt,
+        "inverted_pairs": inversions,
+        "total_pairs": pairs,
+        "inversion_rate": inversions / pairs,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--receivers", nargs="+", required=True)
+    parser.add_argument("--parent", help="Tree parent URL; omit for Single")
+    parser.add_argument("--requests", type=int, default=100)
+    parser.add_argument("--samples", type=int, default=20)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--concurrency", type=int, default=16)
+    parser.add_argument("--interval-ms", type=float, default=0)
+    parser.add_argument("--output-root", type=Path, default=Path("results"))
+    parser.add_argument("--baseline", type=Path, help="Single trial directory for paired speedup")
+    args = parser.parse_args()
+    if args.requests < 2 or min(args.samples, args.concurrency) < 1:
+        parser.error("Use at least two requests and positive samples and concurrency")
+    if not math.isfinite(args.interval_ms) or args.interval_ms < 0:
+        parser.error("--interval-ms must be finite and nonnegative")
+    if len(set(url.rstrip("/") for url in args.receivers)) != len(args.receivers):
+        parser.error("Receiver URLs must be distinct")
+    if not args.parent and len(args.receivers) != 1:
+        parser.error("Single takes exactly one receiver")
+    if len(args.receivers) > args.requests:
+        parser.error("Use at least one request per receiver")
+
+    users = workload(args.requests, args.samples, args.seed)
+    baseline = None
+    if args.baseline:
+        if not args.parent:
+            parser.error("--baseline applies to Tree trials")
+        try:
+            baseline = json.loads((args.baseline / "metrics.json").read_text(encoding="utf-8"))
+            metadata = json.loads((args.baseline / "metadata.json").read_text(encoding="utf-8"))
+            baseline_users = json.loads((args.baseline / "workload.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            parser.error(f"Could not read baseline: {exc}")
+        if (baseline.get("children") != 0 or baseline_users != users
+                or metadata.get("concurrency") != args.concurrency
+                or metadata.get("interval_ms") != args.interval_ms):
+            parser.error("Baseline must be Single with identical workload, concurrency and interval")
+
+    timestamp = datetime.now(timezone.utc)
+    output = args.output_root / f"{timestamp:%Y%m%dT%H%M%SZ}-lan-{uuid.uuid4().hex[:8]}"
+    output.mkdir(parents=True)
+    write_json(output / "workload.json", users)
+    write_json(output / "metadata.json", {
+        "started_at": timestamp.isoformat(),
+        "generator_python": sys.version,
+        "generator_platform": platform.platform(),
+        **{key: value for key, value in vars(args).items() if key not in {"output_root", "baseline"}},
+        "baseline": str(args.baseline.resolve()) if args.baseline else None,
+    })
+    print(output, flush=True)
+    try:
+        result = run(args, output, users)
+    except Exception as exc:
+        write_json(output / "error.json", {"error": str(exc)})
+        raise
+    if baseline is not None:
+        for scope in ("without_rtt", "with_rtt"):
+            result[f"speedup_{scope}"] = baseline[f"total_{scope}_s"] / result[f"total_{scope}_s"]
+    write_json(output / "metrics.json", result)
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()
