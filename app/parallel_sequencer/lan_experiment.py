@@ -1,6 +1,7 @@
 """Send repeatable Single or Tree experiment workloads from a separate PC."""
 
 import argparse
+import gzip
 import json
 import math
 import platform
@@ -13,7 +14,10 @@ from itertools import combinations
 from pathlib import Path
 from random import Random
 
+from ..beyond_lamport import FairSequencer
 from ..probe_client import get_json, post_json
+from .models import OrderedRequestForParent, ParentUserOffsetDistribution
+from .parent import parent_clock_message
 
 
 def write_json(path, value):
@@ -64,6 +68,43 @@ def send_message(receiver, user, row):
             "acknowledged_monotonic_ns": time.monotonic_ns(), **response}
 
 
+def rank_agreement(batches, true_ranks):
+    correct = incorrect = tied = 0
+    ranked = [(rank, true_ranks[message_id])
+              for rank, batch in enumerate(batches) for message_id in batch]
+    for (first_rank, first_true), (second_rank, second_true) in combinations(ranked, 2):
+        if first_rank == second_rank:
+            tied += 1
+        elif first_true < second_true:
+            correct += 1
+        else:
+            incorrect += 1
+    pairs = correct + incorrect + tied
+    return {
+        "ras": correct - incorrect,
+        "ras_normalized": (correct - incorrect) / pairs if pairs else 0.0,
+        "ras_correct_pairs": correct,
+        "ras_incorrect_pairs": incorrect,
+        "ras_tied_pairs": tied,
+    }
+
+
+def evaluation_batches(result):
+    requests = [
+        OrderedRequestForParent(
+            message_id=item["message_id"],
+            client_timestamp_ns=item["client_timestamp_ns"],
+            parent_user_offset=ParentUserOffsetDistribution(**item["parent_user_offset"]),
+        )
+        for item in result["ordered_requests"]
+    ]
+    if [item.message_id for item in requests] != result["ordered_message_ids"]:
+        raise ValueError("Returned request details do not match the final order")
+    sequencer = FairSequencer()
+    batches = sequencer.batch_ordered_messages([parent_clock_message(item) for item in requests])
+    return [[item.message_id for item in batch] for batch in batches], sequencer.model.confidence_threshold
+
+
 def run(args, output, users):
     receivers = [url.rstrip("/") for url in args.receivers]
     parent = args.parent.rstrip("/") if args.parent else None
@@ -77,7 +118,12 @@ def run(args, output, users):
         calibrations = []
         if parent:
             calibrations = list(executor.map(
-                lambda url: post_json(f"{url}/api/parent-clock/calibrate", {"samples": args.samples}),
+                lambda url: post_json(
+                    f"{url}/api/parent-clock/calibrate",
+                    {"samples": args.samples},
+                    # This response waits for every probe and the child's inter-probe sleeps.
+                    timeout=max(60, args.samples * 0.05),
+                ),
                 receivers,
             ))
         probes = list(executor.map(collect_user_probes, assignments, users))
@@ -109,7 +155,8 @@ def run(args, output, users):
         finish = time.monotonic_ns()
 
     ordered_ids = result["ordered_message_ids"]
-    write_json(output / "probes.json", {"calibrations": calibrations, "user_probes": probes})
+    with gzip.open(output / "probes.json.gz", "wt", encoding="utf-8", compresslevel=3) as archive:
+        json.dump({"calibrations": calibrations, "user_probes": probes}, archive, separators=(",", ":"))
     write_json(output / "requests.json", submitted)
     write_json(output / "final_order.json", result)
 
@@ -119,6 +166,10 @@ def run(args, output, users):
     order = [ranks[message_id] for message_id in ordered_ids]
     inversions = sum(first > second for first, second in combinations(order, 2))
     pairs = len(users) * (len(users) - 1) // 2
+    # Rank scoring happens on the generator after both wall-clock timers stop.
+    batches, threshold = evaluation_batches(result)
+    ras = rank_agreement(batches, ranks)
+    write_json(output / "rank_batches.json", {"batch_threshold": threshold, "batches": batches})
     without_rtt = (finish - send_start) / 1_000_000_000
     with_rtt = (finish - probe_start) / 1_000_000_000
     return {
@@ -132,6 +183,7 @@ def run(args, output, users):
         "inverted_pairs": inversions,
         "total_pairs": pairs,
         "inversion_rate": inversions / pairs,
+        **ras,
     }
 
 

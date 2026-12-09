@@ -209,6 +209,7 @@ def main():
     for role in (parent, child, single):
         role.add_argument("--host", default="127.0.0.1")
         role.add_argument("--port", type=int, required=True)
+        role.add_argument("--no-access-log", action="store_true")
     args = parser.parse_args()
     linked_ports = args.child_ports if args.role == "parent" else []
     if args.role == "child":
@@ -223,7 +224,7 @@ def main():
         app = create_child_app(args.child_id, args.parent_port)
     else:
         app = create_child_app("single", None)
-    uvicorn.run(app, host=args.host, port=args.port, workers=1)
+    uvicorn.run(app, host=args.host, port=args.port, workers=1, access_log=not args.no_access_log)
 
 
 if __name__ == "__main__":
