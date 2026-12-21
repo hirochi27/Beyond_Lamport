@@ -1,6 +1,7 @@
 """Send repeatable Single or Tree experiment workloads from a separate PC."""
 
 import argparse
+import csv
 import gzip
 import json
 import math
@@ -53,7 +54,9 @@ def collect_user_probes(receiver, user):
             "client_receive_time_ns": t4 + offset,
             **probe,
         })
-        records.append({"observed_rtt_ns": rtt_ns, "applied_offset_ns": offset, **response})
+        records.append({"observed_rtt_ns": rtt_ns, "applied_offset_ns": offset,
+                        "started_monotonic_ns": start, "registered_monotonic_ns": time.monotonic_ns(),
+                        **response})
     return records
 
 
@@ -105,6 +108,41 @@ def evaluation_batches(result):
     return [[item.message_id for item in batch] for batch in batches], sequencer.model.confidence_threshold
 
 
+def write_timeline(path, start_ns, end_ns, events, outstanding_events=None):
+    second = 1_000_000_000
+    duration_ns = end_ns - start_ns
+    bucket_count = max(1, (duration_ns + second - 1) // second)
+    counts = {name: [0] * bucket_count for name in events}
+    for name, timestamps in events.items():
+        for timestamp in timestamps:
+            index = min((timestamp - start_ns) // second, bucket_count - 1)
+            counts[name][index] += 1
+
+    with path.open("w", newline="", encoding="utf-8-sig") as output:
+        fields = ["start_s", "duration_s", *events, *(f"{name}_per_s" for name in events)]
+        if outstanding_events:
+            fields.append("outstanding_at_end")
+        writer = csv.DictWriter(output, fieldnames=fields)
+        writer.writeheader()
+        outstanding = 0
+        for index in range(bucket_count):
+            width = min(second, duration_ns - index * second) / second
+            row = {name: values[index] for name, values in counts.items()}
+            data = {"start_s": index, "duration_s": width, **row,
+                    **{f"{name}_per_s": count / width for name, count in row.items()}}
+            if outstanding_events:
+                started, completed = outstanding_events
+                outstanding += row[started] - row[completed]
+                data["outstanding_at_end"] = outstanding
+            writer.writerow(data)
+
+
+def latency_percentiles(records, field):
+    values = sorted(record[field] / 1_000_000 for record in records)
+    return {f"{field.removesuffix('_ns')}_p{percentile}_ms":
+            values[math.ceil(len(values) * percentile / 100) - 1] for percentile in (50, 95)}
+
+
 def run(args, output, users):
     receivers = [url.rstrip("/") for url in args.receivers]
     parent = args.parent.rstrip("/") if args.parent else None
@@ -126,6 +164,7 @@ def run(args, output, users):
                 ),
                 receivers,
             ))
+        calibration_end = time.monotonic_ns()
         probes = list(executor.map(collect_user_probes, assignments, users))
         probe_end = time.monotonic_ns()
 
@@ -155,6 +194,26 @@ def run(args, output, users):
         finish = time.monotonic_ns()
 
     ordered_ids = result["ordered_message_ids"]
+    for row in submitted:
+        row["ack_latency_ns"] = row["acknowledged_monotonic_ns"] - row["send_started_monotonic_ns"]
+        row["ordering_latency_ns"] = finish - row["send_started_monotonic_ns"]
+        row["ordering_latency_from_generation_ns"] = finish - row["generation_monotonic_ns"]
+    write_json(output / "timing.json", {
+        "probe_start_monotonic_ns": probe_start,
+        "parent_calibration_end_monotonic_ns": calibration_end,
+        "probe_end_monotonic_ns": probe_end,
+        "send_start_monotonic_ns": send_start,
+        "final_order_received_monotonic_ns": finish,
+    })
+    write_timeline(output / "probe_timeline.csv", probe_start, probe_end, {
+        "probes_started": (sample["started_monotonic_ns"] for group in probes for sample in group),
+        "probes_registered": (sample["registered_monotonic_ns"] for group in probes for sample in group),
+    })
+    write_timeline(output / "request_timeline.csv", send_start, finish, {
+        "generated": (row["generation_monotonic_ns"] for row in submitted),
+        "sent": (row["send_started_monotonic_ns"] for row in submitted),
+        "acknowledged": (row["acknowledged_monotonic_ns"] for row in submitted),
+    }, outstanding_events=("generated", "acknowledged"))
     with gzip.open(output / "probes.json.gz", "wt", encoding="utf-8", compresslevel=3) as archive:
         json.dump({"calibrations": calibrations, "user_probes": probes}, archive, separators=(",", ":"))
     write_json(output / "requests.json", submitted)
@@ -176,6 +235,7 @@ def run(args, output, users):
         "requests": len(users),
         "children": len(receivers) if parent else 0,
         "probe_phase_s": (probe_end - probe_start) / 1_000_000_000,
+        "parent_calibration_s": (calibration_end - probe_start) / 1_000_000_000 if parent else 0.0,
         "total_without_rtt_s": without_rtt,
         "total_with_rtt_s": with_rtt,
         "throughput_without_rtt": len(users) / without_rtt,
@@ -183,6 +243,9 @@ def run(args, output, users):
         "inverted_pairs": inversions,
         "total_pairs": pairs,
         "inversion_rate": inversions / pairs,
+        **latency_percentiles(submitted, "ack_latency_ns"),
+        **latency_percentiles(submitted, "ordering_latency_ns"),
+        **latency_percentiles(submitted, "ordering_latency_from_generation_ns"),
         **ras,
     }
 
@@ -198,6 +261,7 @@ def main():
     parser.add_argument("--interval-ms", type=float, default=0)
     parser.add_argument("--output-root", type=Path, default=Path("results"))
     parser.add_argument("--baseline", type=Path, help="Single trial directory for paired speedup")
+    parser.add_argument("--phase", choices=("warmup", "measurement", "cooldown"), default="measurement")
     args = parser.parse_args()
     if args.requests < 2 or min(args.samples, args.concurrency) < 1:
         parser.error("Use at least two requests and positive samples and concurrency")
@@ -234,6 +298,7 @@ def main():
         "started_at": timestamp.isoformat(),
         "generator_python": sys.version,
         "generator_platform": platform.platform(),
+        "http_connection_policy": "new_tcp_connection_per_request",
         **{key: value for key, value in vars(args).items() if key not in {"output_root", "baseline"}},
         "baseline": str(args.baseline.resolve()) if args.baseline else None,
     })

@@ -8,6 +8,11 @@ requests=${1:-10}
 children=${2:-1}
 samples=${3:-5}
 seed=${4:-42}
+warmup_runs=${LAMPORT_WARMUP_RUNS:-0}
+warmup_requests=${LAMPORT_WARMUP_REQUESTS:-$requests}
+warmup_samples=${LAMPORT_WARMUP_SAMPLES:-$samples}
+measurement_runs=${LAMPORT_MEASUREMENT_RUNS:-1}
+cooldown_runs=${LAMPORT_COOLDOWN_RUNS:-0}
 if [[ ! $children =~ ^[1-4](,[1-4])*$ ]]; then
     echo "Choose one or more child counts from 1 through 4." >&2
     exit 2
@@ -92,26 +97,64 @@ start_server() {
 }
 
 run_load() {
+    local trial_seed=$1 trial_requests=$2 trial_samples=$3
+    shift 3
     taskset -c 10 "$python_path" -B -m app.parallel_sequencer.lan_experiment \
-        --requests "$requests" --samples "$samples" --seed "$seed" \
+        --requests "$trial_requests" --samples "$trial_samples" --seed "$trial_seed" \
         --interval-ms "${LAMPORT_INTERVAL_MS:-0}" "$@"
 }
 
+run_series() {
+    local directory=$1 phase phase_count index trial_dir trial_seed trial_requests trial_samples
+    shift
+    local -a baseline_args baseline
+    for phase in warmup measurement cooldown; do
+        trial_requests=$requests
+        trial_samples=$samples
+        case "$phase" in
+            warmup)
+                phase_count=$warmup_runs
+                trial_requests=$warmup_requests
+                trial_samples=$warmup_samples
+                ;;
+            measurement) phase_count=$measurement_runs ;;
+            cooldown) phase_count=$cooldown_runs ;;
+        esac
+        for ((index=1; index<=phase_count; index++)); do
+            case "$phase" in
+                warmup) trial_seed=$((seed - warmup_runs + index - 1)) ;;
+                measurement) trial_seed=$((seed + index - 1)) ;;
+                cooldown) trial_seed=$((seed + measurement_runs + index - 1)) ;;
+            esac
+            trial_dir="$output/$phase-$index"
+            if (( warmup_runs == 0 && measurement_runs == 1 && cooldown_runs == 0 )); then
+                trial_dir="$output"
+            fi
+            baseline_args=()
+            if [[ $directory != single && $phase == measurement ]]; then
+                baseline=("$trial_dir"/single/*)
+                baseline_args=(--baseline "${baseline[0]}")
+            fi
+            run_load "$trial_seed" "$trial_requests" "$trial_samples" \
+                --phase "$phase" --output-root "$trial_dir/$directory" \
+                "${baseline_args[@]}" "$@"
+        done
+    done
+}
+
 start_server 0 "$parent_port" single single
-run_load --receivers "http://127.0.0.1:$parent_port" --output-root "$output/single"
+run_series single --receivers "http://127.0.0.1:$parent_port"
 stop_servers
 
-baseline=("$output"/single/*)
 for count in "${configurations[@]}"; do
     start_server 0 "$parent_port" "tree-$count-parent" parent --child-ports "${child_ports[@]:0:count}"
     for ((index=0; index<count; index++)); do
         start_server "${child_cpus[index]}" "${child_ports[index]}" "tree-$count-child-$((index+1))" \
             child --child-id "child-$((index+1))" --parent-port "$parent_port"
     done
-    tree_dir="$output/tree-$count"
-    if (( ${#configurations[@]} == 1 )); then tree_dir="$output/tree"; fi
-    run_load --parent "http://127.0.0.1:$parent_port" --receivers "${receiver_urls[@]:0:count}" \
-        --output-root "$tree_dir" --baseline "${baseline[0]}"
+    tree_dir="tree-$count"
+    if (( ${#configurations[@]} == 1 )); then tree_dir="tree"; fi
+    run_series "$tree_dir" --parent "http://127.0.0.1:$parent_port" --receivers "${receiver_urls[@]:0:count}"
     stop_servers
 done
 
