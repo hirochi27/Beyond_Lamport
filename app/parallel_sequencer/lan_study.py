@@ -14,7 +14,7 @@ from pathlib import Path
 from statistics import median
 
 ROOT = Path(__file__).resolve().parents[2]
-CONFIGS = ["Single", "Child 1", "Child 2", "Child 3", "Child 4"]
+CONFIGS = ["Single", *(f"Child {count}" for count in range(1, 11))]
 DEFAULT_REQUESTS = [100, 300, 500, *range(1000, 10_001, 500)]
 CHARTS = {
     "time_with_rtt": "total_with_rtt_s",
@@ -101,13 +101,14 @@ def export(destination, sources):
     if latency_rows:
         write_csv(destination / "latency_vs_throughput.csv", latency_fields, latency_rows)
 
+    configurations = CONFIGS[:max(5, max(row["children"] for row in rows) + 1)]
     for chart, measure in CHARTS.items():
         wide = {}
         for row in summary:
             key = tuple(row[name] for name in inputs)
             record = wide.setdefault(key, dict(zip(inputs, key, strict=True)))
             record[row["configuration"]] = row.get(f"median_{measure}", "")
-        write_csv(destination / f"{chart}.csv", [*inputs, *CONFIGS], wide.values())
+        write_csv(destination / f"{chart}.csv", [*inputs, *configurations], wide.values())
     return len(rows)
 
 
@@ -116,10 +117,45 @@ def capture(*args):
     return result.stdout.strip()
 
 
+def cpu_layout(args):
+    child_count = max(args.children)
+    allowed = os.sched_getaffinity(0)
+    topology = Path("/sys/devices/system/cpu")
+
+    def core(cpu):
+        return (topology / f"cpu{cpu}/topology/thread_siblings_list").read_text().strip()
+
+    if args.auto_cpus:
+        representatives = {}
+        for cpu in sorted(allowed):
+            representatives.setdefault(core(cpu), cpu)
+        cpus = list(representatives.values())[:child_count + 2]
+        if len(cpus) != child_count + 2:
+            raise ValueError(f"Need {child_count + 2} distinct cores for parent, generator and children, "
+                             f"but only {len(cpus)} are available")
+        parent, generator, *children = cpus
+    else:
+        parent = 0 if args.parent_cpu is None else args.parent_cpu
+        generator = 10 if args.generator_cpu is None else args.generator_cpu
+        children = (args.child_cpus if args.child_cpus is not None else [2, 4, 6, 8])[:child_count]
+        if len(children) < child_count:
+            raise ValueError("Supply enough --child-cpus for the largest configuration, or use --auto-cpus")
+        cpus = [parent, generator, *children]
+        if set(cpus) - allowed:
+            raise ValueError(f"CPU IDs outside the permitted affinity: {sorted(set(cpus) - allowed)}")
+        if len({core(cpu) for cpu in cpus}) != len(cpus):
+            raise ValueError("Parent, generator and children must use distinct cores")
+    return {"single_or_parent": parent, "children": children, "generator": generator}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--requests", type=int, nargs="+", default=DEFAULT_REQUESTS, help="default: 100, 300, 500, then 1000 to 10000 in steps of 500")
     parser.add_argument("--children", type=int, nargs="+", default=[1, 2, 3, 4])
+    parser.add_argument("--auto-cpus", action="store_true", help="select one allowed CPU per distinct core")
+    parser.add_argument("--parent-cpu", type=int)
+    parser.add_argument("--generator-cpu", type=int)
+    parser.add_argument("--child-cpus", type=int, nargs="+")
     parser.add_argument("--samples", type=int, default=500, help="probes per client (default: 500)")
     parser.add_argument("--repeats", type=int, default=1, help="measured trials per configuration (default: 1)")
     parser.add_argument("--warmup-runs", type=int, default=1, help="trials before measurement (default: 1)")
@@ -133,7 +169,7 @@ def main():
     if not args.export_existing and (
         len(set(args.requests)) != len(args.requests)
         or len(set(args.children)) != len(args.children)
-        or not 1 <= min(args.children) <= max(args.children) <= 4
+        or not 1 <= min(args.children) <= max(args.children) < len(CONFIGS)
         or min(args.requests) < max(2, max(args.children))
         or min(args.samples, args.repeats) < 1
         or min(args.warmup_runs, args.cooldown_runs) < 0
@@ -141,6 +177,14 @@ def main():
         or not 0 <= args.interval_ms < float("inf")
     ):
         parser.error("Invalid study configuration")
+    affinity = None
+    if not args.export_existing:
+        if args.auto_cpus and any(value is not None for value in (args.parent_cpu, args.generator_cpu, args.child_cpus)):
+            parser.error("Use --auto-cpus or explicit CPU IDs")
+        try:
+            affinity = cpu_layout(args)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
 
     timestamp = datetime.now(timezone.utc)
     destination = ROOT / "results" / f"{timestamp:%Y%m%dT%H%M%SZ}-http-study-{uuid.uuid4().hex[:8]}"
@@ -155,7 +199,7 @@ def main():
         "cpu_topology": capture("lscpu", "-e=CPU,CORE,SOCKET"),
         "platform": platform.platform(),
         "python": sys.version,
-        "cpu_affinity": {"single_or_parent": 0, "children": [2, 4, 6, 8], "generator": 10},
+        "cpu_affinity": affinity,
         "mode": "export_existing" if args.export_existing else "new_measurement",
         "http_connection_policy": "new_tcp_connection_per_request",
         "parameters": vars(args),
@@ -178,6 +222,9 @@ def main():
                 cwd=ROOT, check=True,
                 env={**os.environ, "LAMPORT_RUN_DIR": str(directory),
                      "LAMPORT_PYTHON": sys.executable, "LAMPORT_INTERVAL_MS": str(args.interval_ms),
+                     "LAMPORT_PARENT_CPU": str(affinity["single_or_parent"]),
+                     "LAMPORT_GENERATOR_CPU": str(affinity["generator"]),
+                     "LAMPORT_CHILD_CPUS": ",".join(map(str, affinity["children"])),
                      "LAMPORT_WARMUP_RUNS": str(args.warmup_runs),
                      "LAMPORT_WARMUP_REQUESTS": str(min(args.warmup_requests, count)),
                      "LAMPORT_WARMUP_SAMPLES": str(min(args.warmup_samples, args.samples)),

@@ -34,3 +34,60 @@ curl --fail-with-body -H 'Content-Type: application/json' -d '{"expected_counts"
 
 子は確定後の追加送信を409で拒否し、同じ件数での確定リクエストには同じ順序を返す。
 次の試行を始める前に、全子の /api/experiment/reset へ POST してから再校正する。
+
+
+別サーバーへの計測引き継ぎ
+========================
+
+実験の目的
+
+先着販売のようなリクエストの集中を想定し、単一シーケンサ（Single）と、親・子に分けたシーケンサ（Tree）で処理時間、スループット、順序精度を比較する。
+現行方式は、固定件数を受け付けてから全件の最終順序を返す。Tree は子ごとに整列し、親が子内の順序を保って統合する。
+
+準備
+
+parallel-sequencer ブランチの最新の計測コードを使う。子10対応が別端末のチェックアウトに入っているか、lan_study の --help に --auto-cpus があることを確認する。
+Linux 上でリポジトリのルートから実行する。Python 3.12 以上、bash、taskset、curl が必要。デスクトップでの既存計測は WSL2 の Python 3.14.4。
+仮想環境がなければ次のように準備する。別端末の仮想環境はコピーせず、その端末で作る。
+
+python3 -m venv ~/.venvs/beyond-lamport
+~/.venvs/beyond-lamport/bin/python -m pip install fastapi 'uvicorn[standard]' 'pydantic>=2'
+lscpu -e=CPU,CORE,SOCKET,ONLINE
+
+Single／親、負荷生成、各子には別々のコアを割り当てる。子10では実行プロセスから利用できる12コアが必要。
+--auto-cpus は OS が報告する SMT の組と実行プロセスの affinity を確認し、各コアから論理CPUを1つ選ぶ。手動指定には --parent-cpu、--generator-cpu、--child-cpus を使う。
+VM／WSL の場合はゲストが報告する割り当てを確認できる。ホストの物理コア固定や専有が要件なら、ホスト側の割り当ても確認して記録する。
+実験は同一サーバーの 127.0.0.1 上の HTTP/1.1。HTTPリクエストごとにTCP接続を作る。スクリプトがポート18000〜18010でサーバーを起動し、構成を切り替え、終了時に停止する。別の計測との同時実行は避ける。
+
+動作確認と本計測
+
+まず子10を含む小規模な試行で、サーバー起動とCSV出力を確認する。
+
+~/.venvs/beyond-lamport/bin/python -B -m app.parallel_sequencer.lan_study \
+  --auto-cpus --requests 20 --children 10 --samples 5
+
+本計測は次のコマンド。100件と、500件から5000件まで500件刻みで測る。各件数でSingleと子1〜10を1回ずつ、計121試行。動作確認の結果とは別のフォルダに保存される。
+
+~/.venvs/beyond-lamport/bin/python -B -m app.parallel_sequencer.lan_study \
+  --auto-cpus --requests 100 500 1000 1500 2000 2500 3000 3500 4000 4500 5000 \
+  --children 1 2 3 4 5 6 7 8 9 10 --samples 500
+
+既定では、各構成で同じサーバーを起動したまま、最大20件・クライアントあたり最大5プローブのウォームアップを1回行う。その後で試行データをリセットし、本計測を1回行う。終了側の追加試行は0回。
+本計測は1クライアント1件、クライアントあたり500プローブ。Tree は親子間の時計校正も行う。仮想クライアントの平均時計ずれは -150〜+150 ms の整数から抽選し、標準偏差20 msの正規分布を使う。既定シードは42、生成間隔は0 ms。同じ件数のSingleとTreeで同じ人工オフセット入力を使う。実際の生成時刻は試行ごとに記録する。
+
+指標とグラフ
+
+RTTあり全体時間は、本計測の時計プローブ開始から最終順序の受信まで。RTTなし全体時間は、本計測のリクエスト生成・送信開始から同じ受信時点まで。同じ試行から両方を取る。
+全体スループットはリクエスト数を対応する全体時間で割った値。受付レイテンシは送信開始から受付応答まで、順序確定レイテンシは送信開始から最終順序が返るまで。各 p50・p95 を保存し、生成から順序確定までの値も別に残す。
+全体時間と全体スループットは最終順序まで含める。投入中の受付スループットの時系列グラフだけ、投入終了後を同じ基準で表示から外してよい。元のCSVの行は保持する。固定件数を一斉投入した試行の値を、定常状態の処理能力とは区別する。
+順序精度は人工オフセットを足す前の生成順と照合する。隣接ペアの先行確率が75%を超えたところでバッチを分け、正順 +1、逆順 -1、同一バッチ 0 のRASを計算する。件数が異なる場合は正規化RASと同順位率を見る。RASの採点は計時の外で行う。
+
+結果の場所と検証状況
+
+実行開始時に表示される results/…-http-study-…/ に結果を保存する。
+trials.csv は本計測、all_phases.csv はウォームアップを含む全試行、summary.csv は件数・構成別の集計。各試行の CPU 固定は cpu-affinity.log を確認する。
+time_with_rtt.csv、time_without_rtt.csv、throughput_without_rtt.csv、ordering_accuracy_ras.csv は横軸が件数のグラフ用。
+throughput_by_children.csv は横軸が子の数（0はSingle）、latency_vs_throughput.csv は横軸が実測スループット、縦軸が順序確定レイテンシのグラフ用。後者で負荷に対する曲線を作るには、件数を固定し --interval-ms を変えた追加試行が必要。
+各試行には request_timeline.csv、probe_timeline.csv、timing.json、requests.json、final_order.json、rank_batches.json、probes.json.gz が残る。
+study.json の実行時のGit状態、OS、CPU割り当て、条件を確認し、サーバーの配置も実験記録に残す。results/ の生データはGitの除外対象で、別端末へは必要なファイルを別途コピーする。
+デスクトップ旧計測は子1〜4で最大5000件まで一部完了。今回の子10対応はCPU割り当てとCSV出力の検証済み。別サーバーでの子10の実測は未実施。

@@ -13,20 +13,26 @@ warmup_requests=${LAMPORT_WARMUP_REQUESTS:-$requests}
 warmup_samples=${LAMPORT_WARMUP_SAMPLES:-$samples}
 measurement_runs=${LAMPORT_MEASUREMENT_RUNS:-1}
 cooldown_runs=${LAMPORT_COOLDOWN_RUNS:-0}
-if [[ ! $children =~ ^[1-4](,[1-4])*$ ]]; then
-    echo "Choose one or more child counts from 1 through 4." >&2
+if [[ ! $children =~ ^([1-9]|10)(,([1-9]|10))*$ ]]; then
+    echo "Choose one or more child counts from 1 through 10." >&2
     exit 2
 fi
 IFS=, read -r -a configurations <<< "$children"
 
 parent_port=18000
-child_cpus=(2 4 6 8)
+parent_cpu=${LAMPORT_PARENT_CPU:-0}
+generator_cpu=${LAMPORT_GENERATOR_CPU:-10}
+IFS=, read -r -a child_cpus <<< "${LAMPORT_CHILD_CPUS:-2,4,6,8}"
 child_ports=()
 receiver_urls=()
 max_children=0
 for count in "${configurations[@]}"; do
     if (( count > max_children )); then max_children=$count; fi
 done
+if (( max_children > ${#child_cpus[@]} )); then
+    echo "Supply a CPU ID for each child through LAMPORT_CHILD_CPUS." >&2
+    exit 2
+fi
 for ((index=0; index<max_children; index++)); do
     port=$((parent_port + index + 1))
     child_ports+=("$port")
@@ -99,7 +105,7 @@ start_server() {
 run_load() {
     local trial_seed=$1 trial_requests=$2 trial_samples=$3
     shift 3
-    taskset -c 10 "$python_path" -B -m app.parallel_sequencer.lan_experiment \
+    taskset -c "$generator_cpu" "$python_path" -B -m app.parallel_sequencer.lan_experiment \
         --requests "$trial_requests" --samples "$trial_samples" --seed "$trial_seed" \
         --interval-ms "${LAMPORT_INTERVAL_MS:-0}" "$@"
 }
@@ -142,12 +148,12 @@ run_series() {
     done
 }
 
-start_server 0 "$parent_port" single single
+start_server "$parent_cpu" "$parent_port" single single
 run_series single --receivers "http://127.0.0.1:$parent_port"
 stop_servers
 
 for count in "${configurations[@]}"; do
-    start_server 0 "$parent_port" "tree-$count-parent" parent --child-ports "${child_ports[@]:0:count}"
+    start_server "$parent_cpu" "$parent_port" "tree-$count-parent" parent --child-ports "${child_ports[@]:0:count}"
     for ((index=0; index<count; index++)); do
         start_server "${child_cpus[index]}" "${child_ports[index]}" "tree-$count-child-$((index+1))" \
             child --child-id "child-$((index+1))" --parent-port "$parent_port"
